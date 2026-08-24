@@ -1,0 +1,139 @@
+---
+# Removes leftover "openshift-debug-*" projects created by `oc debug`.
+#
+# Auth: bearer token against the API (no oc binary, no kubeconfig needed).
+# In AAP, attach an "OpenShift or Kubernetes API Bearer Token" credential and the
+# K8S_AUTH_HOST / K8S_AUTH_API_KEY / K8S_AUTH_VERIFY_SSL / K8S_AUTH_SSL_CA_CERT
+# env vars are injected for you -- then you can drop openshift_api_url/token below.
+#
+# Run with --check --diff first to see what would go.
+
+- name: Clean up leftover oc-debug projects
+  hosts: localhost
+  gather_facts: false
+  connection: local
+
+  vars:
+    openshift_api_url: "{{ lookup('env', 'K8S_AUTH_HOST') | default('https://api.cluster.example.com:6443', true) }}"
+    openshift_token: "{{ lookup('env', 'K8S_AUTH_API_KEY') }}"
+    openshift_validate_certs: true
+
+    debug_ns_pattern: '^openshift-debug-'
+
+    # Safety margin: never touch a namespace younger than this, so a debug
+    # session someone is running right now does not get pulled out from under them.
+    min_age_minutes: 30
+
+    # Set to true to force-clear finalizers on projects stuck in Terminating.
+    force_finalize_stuck: false
+
+  module_defaults:
+    group/kubernetes.core.k8s:
+      host: "{{ openshift_api_url }}"
+      api_key: "{{ openshift_token }}"
+      validate_certs: "{{ openshift_validate_certs }}"
+
+  tasks:
+    - name: Fail early if no token is available
+      ansible.builtin.assert:
+        that:
+          - openshift_token | default('', true) | length > 0
+        fail_msg: >-
+          No API token. Export K8S_AUTH_API_KEY, pass -e openshift_token=...,
+          or attach a Kubernetes API Bearer Token credential in AAP.
+        quiet: true
+
+    - name: Fetch all projects from the API
+      kubernetes.core.k8s_info:
+        api_version: project.openshift.io/v1
+        kind: Project
+      register: project_list
+
+    - name: Compute the age cutoff timestamp
+      ansible.builtin.set_fact:
+        age_cutoff: >-
+          {{ '%Y-%m-%dT%H:%M:%SZ' | strftime(now(utc=True).timestamp() | int - (min_age_minutes | int * 60), utc=True) }}
+
+    # creationTimestamp is fixed-width RFC3339 UTC, so a plain string compare
+    # is a correct chronological compare -- no date parsing needed.
+    - name: Select stale debug projects
+      ansible.builtin.set_fact:
+        debug_projects: >-
+          {{ project_list.resources
+             | selectattr('metadata.name', 'match', debug_ns_pattern)
+             | map(attribute='metadata')
+             | selectattr('creationTimestamp', 'lt', age_cutoff)
+             | map(attribute='name') | list | sort }}
+        skipped_projects: >-
+          {{ project_list.resources
+             | selectattr('metadata.name', 'match', debug_ns_pattern)
+             | map(attribute='metadata')
+             | rejectattr('creationTimestamp', 'lt', age_cutoff)
+             | map(attribute='name') | list | sort }}
+
+    - name: Report what was found
+      ansible.builtin.debug:
+        msg:
+          - "Cutoff: anything created before {{ age_cutoff }}"
+          - "To delete ({{ debug_projects | length }}): {{ debug_projects | default('none') }}"
+          - "Too fresh, left alone ({{ skipped_projects | length }}): {{ skipped_projects | default('none') }}"
+
+    - name: Delete stale debug projects
+      kubernetes.core.k8s:
+        state: absent
+        api_version: project.openshift.io/v1
+        kind: Project
+        name: "{{ item }}"
+        wait: true
+        wait_timeout: 120
+      loop: "{{ debug_projects }}"
+      loop_control:
+        label: "{{ item }}"
+      register: deletion
+      failed_when:
+        - deletion is failed
+        - "'not found' not in (deletion.msg | default('') | lower)"
+
+    # Debug namespaces occasionally hang in Terminating when a pod's finalizer
+    # or an orphaned APIService blocks GC. Clearing finalizers is a blunt tool:
+    # it drops the namespace record while child objects may still exist.
+    # Only enable it once you know why the namespace is stuck.
+    - name: Handle projects stuck in Terminating
+      when: force_finalize_stuck | bool
+      block:
+        - name: Re-read projects after deletion
+          kubernetes.core.k8s_info:
+            api_version: project.openshift.io/v1
+            kind: Project
+          register: post_delete
+
+        - name: Identify stuck projects
+          ansible.builtin.set_fact:
+            stuck_projects: >-
+              {{ post_delete.resources
+                 | selectattr('metadata.name', 'match', debug_ns_pattern)
+                 | selectattr('status.phase', 'defined')
+                 | selectattr('status.phase', 'equalto', 'Terminating')
+                 | map(attribute='metadata.name') | list | sort }}
+
+        - name: Clear namespace finalizers via the finalize subresource
+          ansible.builtin.uri:
+            url: "{{ openshift_api_url }}/api/v1/namespaces/{{ item }}/finalize"
+            method: PUT
+            headers:
+              Authorization: "Bearer {{ openshift_token }}"
+              Content-Type: application/json
+            body_format: json
+            body:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: "{{ item }}"
+              spec:
+                finalizers: []
+            validate_certs: "{{ openshift_validate_certs }}"
+            status_code: [200, 404]
+          loop: "{{ stuck_projects }}"
+          loop_control:
+            label: "{{ item }}"
+          no_log: true
