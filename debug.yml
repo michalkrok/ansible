@@ -1,22 +1,28 @@
 ---
 # Removes leftover "openshift-debug-*" projects created by `oc debug`.
 #
+# Runs on per-cluster toolstations: one inventory host per cluster, each with a
+# venv at /web/venv holding the kubernetes client. The pre_tasks pick that
+# interpreter up automatically and fail loudly if it is unusable.
+#
 # Auth: bearer token against the API (no oc binary, no kubeconfig needed).
-# In AAP, attach an "OpenShift or Kubernetes API Bearer Token" credential and the
-# K8S_AUTH_HOST / K8S_AUTH_API_KEY / K8S_AUTH_VERIFY_SSL / K8S_AUTH_SSL_CA_CERT
-# env vars are injected for you -- then you can drop openshift_api_url/token below.
+# Set openshift_api_url / openshift_token in host_vars per cluster, vault the token.
 #
 # Run with --check --diff first to see what would go.
 
 - name: Clean up leftover oc-debug projects
-  hosts: localhost
+  hosts: toolstations
   gather_facts: false
-  connection: local
 
   vars:
-    openshift_api_url: "{{ lookup('env', 'K8S_AUTH_HOST') | default('https://api.cluster.example.com:6443', true) }}"
-    openshift_token: "{{ lookup('env', 'K8S_AUTH_API_KEY') }}"
+    # Set per cluster in inventory host_vars. Do NOT use lookup('env', ...) here:
+    # lookups evaluate on the controller, not on the toolstation.
+    openshift_api_url: "https://api.cluster.example.com:6443"
+    openshift_token: ""
     openshift_validate_certs: true
+
+    # Interpreter that actually has the kubernetes + PyYAML libs.
+    venv_python: /web/venv/bin/python
 
     debug_ns_pattern: '^openshift-debug-'
 
@@ -27,11 +33,39 @@
     # Set to true to force-clear finalizers on projects stuck in Terminating.
     force_finalize_stuck: false
 
-  module_defaults:
-    group/kubernetes.core.k8s:
-      host: "{{ openshift_api_url }}"
-      api_key: "{{ openshift_token }}"
-      validate_certs: "{{ openshift_validate_certs }}"
+  pre_tasks:
+    # raw needs no Python on the target, so this probe cannot fail for the same
+    # reason the k8s modules do.
+    - name: Look for the venv interpreter
+      ansible.builtin.raw: "test -x {{ venv_python }}"
+      register: venv_probe
+      failed_when: false
+      changed_when: false
+
+    - name: Prefer the venv interpreter where it exists
+      ansible.builtin.set_fact:
+        ansible_python_interpreter: "{{ venv_python }}"
+      when: venv_probe.rc == 0
+
+    - name: Confirm the chosen interpreter can import the client
+      ansible.builtin.command: >-
+        {{ ansible_python_interpreter | default('python3') }}
+        -c "import kubernetes, yaml, sys; print(sys.executable, kubernetes.__version__)"
+      register: client_probe
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with a useful message if the client is missing
+      ansible.builtin.fail:
+        msg: >-
+          No usable Python interpreter on {{ inventory_hostname }}.
+          {{ venv_python }} was {{ 'found' if venv_probe.rc == 0 else 'not found or not executable' }}.
+          Import check said: {{ client_probe.stderr | default('') | trim }}
+      when: client_probe.rc != 0
+
+    - name: Report the interpreter in use
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} using {{ client_probe.stdout | trim }}"
 
   tasks:
     - name: Fail early if no token is available
@@ -45,6 +79,9 @@
 
     - name: Fetch all projects from the API
       kubernetes.core.k8s_info:
+        host: "{{ openshift_api_url }}"
+        api_key: "{{ openshift_token }}"
+        validate_certs: "{{ openshift_validate_certs }}"
         api_version: project.openshift.io/v1
         kind: Project
       register: project_list
@@ -80,6 +117,9 @@
 
     - name: Delete stale debug projects
       kubernetes.core.k8s:
+        host: "{{ openshift_api_url }}"
+        api_key: "{{ openshift_token }}"
+        validate_certs: "{{ openshift_validate_certs }}"
         state: absent
         api_version: project.openshift.io/v1
         kind: Project
@@ -103,6 +143,9 @@
       block:
         - name: Re-read projects after deletion
           kubernetes.core.k8s_info:
+            host: "{{ openshift_api_url }}"
+            api_key: "{{ openshift_token }}"
+            validate_certs: "{{ openshift_validate_certs }}"
             api_version: project.openshift.io/v1
             kind: Project
           register: post_delete
